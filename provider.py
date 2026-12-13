@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from html.parser import HTMLParser
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 from agent.web_search_provider import WebSearchProvider
+from tools.url_safety import create_ssrf_safe_async_client, is_safe_url  # ty: ignore[missing-module-member]  # Hermes forwards this public API to utils.url_safety.
 
 if __package__:
 	from .dependencies import load_dependencies
 else:
 	from dependencies import load_dependencies
 
+# Hermes budgets converted text, not the downloaded page. Leave room for markup but bound each concurrent fetch.
+_MAX_PAGE_BYTES = 16 * 1024 * 1024
+_PDF_ERROR = "Basic Web Extract cannot convert PDF files. Download the file and use read_file."
 _CHROME_USER_AGENT = (
 	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 	"(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
 )
+
+
+class _HeadComplete(Exception):
+	"""Stop before scanning the document body and its SVG titles."""
 
 
 class _TitleParser(HTMLParser):
@@ -27,12 +36,14 @@ class _TitleParser(HTMLParser):
 		self._parts: list[str] = []
 
 	def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-		if tag.lower() == "title":
+		if tag in {"body", "svg"}:
+			raise _HeadComplete
+		if tag == "title":
 			self._in_title = True
 
 	def handle_endtag(self, tag: str) -> None:
-		if tag.lower() == "title":
-			self._in_title = False
+		if tag in {"title", "head"}:
+			raise _HeadComplete
 
 	def handle_data(self, data: str) -> None:
 		if self._in_title:
@@ -47,9 +58,40 @@ def _page_title(html: str) -> str:
 	parser = _TitleParser()
 	try:
 		parser.feed(html)
+	except _HeadComplete:
+		pass
 	except Exception:
 		return ""
 	return parser.title
+
+
+def _convert_page(body: bytearray, encoding: str, content_type: str, convert: Callable[[str], Any]) -> tuple[str, str]:
+	text = body.decode(encoding, errors="replace")
+	if "html" in content_type or "<html" in text[:1000].lower():
+		return _page_title(text), convert(text).content.strip()
+	return "", text.strip()
+
+
+def _refusal(url: str, rule: str, message: str) -> dict[str, Any]:
+	# Identify local limits separately from user blocklist rules. Neither should trigger external rescue.
+	return {
+		"error": message,
+		"blocked_by_policy": {"host": urlparse(url).hostname, "rule": rule, "source": "basic"},
+	}
+
+
+def _redirect_refusal(url: str) -> dict[str, Any] | None:
+	# Hermes checks the initial and reported final URL, but only the provider sees intermediate hops.
+	from tools.website_policy import check_website_access
+
+	if blocked := check_website_access(url):
+		return {
+			"error": blocked["message"],
+			"blocked_by_policy": {key: blocked[key] for key in ("host", "rule", "source")},
+		}
+	if not is_safe_url(url):
+		return _refusal(url, "url_safety", "Blocked unsafe redirect target")
+	return None
 
 
 class BasicExtractProvider(WebSearchProvider):
@@ -64,8 +106,7 @@ class BasicExtractProvider(WebSearchProvider):
 		return "Basic Web Extract"
 
 	def is_available(self) -> bool:
-		# The provider remains selectable before dependencies exist because its
-		# first extraction installs them lazily.
+		# No credentials required. Dependency errors belong to extraction, not the login picker.
 		return True
 
 	def supports_search(self) -> bool:
@@ -105,8 +146,8 @@ class BasicExtractProvider(WebSearchProvider):
 			"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
 		}
 
-		async with httpx.AsyncClient(
-			follow_redirects=True,
+		async with create_ssrf_safe_async_client(
+			follow_redirects=False,
 			headers=headers,
 			limits=limits,
 			timeout=timeout,
@@ -122,34 +163,60 @@ class BasicExtractProvider(WebSearchProvider):
 		url: str,
 	) -> dict[str, Any]:
 		base = self._base_result(url)
-		if urlparse(url).scheme.lower() not in {"http", "https"}:
-			return {**base, "error": "Only http:// and https:// URLs are supported"}
-
 		try:
-			response = await client.get(url)
-			response.raise_for_status()
-			content_type = response.headers.get("content-type", "").lower()
-			text = response.text
-			is_html = "html" in content_type or "<html" in text[:1000].lower()
-			title = _page_title(text) if is_html else ""
-			markdown = convert(text).content.strip() if is_html else text.strip()
+			if urlparse(url).scheme.lower() not in {"http", "https"}:
+				return {**base, "error": "Only http:// and https:// URLs are supported"}
 
-			final_url = str(response.url)
-			return {
-				"url": final_url,
-				"title": title,
-				"content": markdown,
-				"raw_content": markdown,
-				"metadata": {
-					"sourceURL": final_url,
-					"title": title,
-					"contentType": content_type,
-					"statusCode": response.status_code,
-					"provider": self.name,
-				},
-			}
+			request = client.build_request("GET", url)
+			for hop in range(client.max_redirects + 1):
+				if hop and (refusal := await asyncio.to_thread(_redirect_refusal, str(request.url))):
+					return {**base, **refusal}
+				try:
+					response = await client.send(request, stream=True)
+				except ValueError:
+					# Hermes's guarded transport raises ValueError on a connection-time address refusal.
+					return {**base, **_refusal(str(request.url), "url_safety", "Blocked invalid or unsafe request")}
+				async with aclosing(response):
+					# Follow HTTPX's resolved request without buffering intermediate responses.
+					if response.next_request is not None:
+						request = response.next_request
+						continue
+					return await self._page_result(response, convert, base)
+			return {**base, "error": "Basic extraction failed: exceeded maximum allowed redirects"}
 		except Exception as exc:
 			return {**base, "error": f"Basic extraction failed: {exc}"}
+
+	async def _page_result(self, response: Any, convert: Callable[[str], Any], base: dict[str, Any]) -> dict[str, Any]:
+		if response.is_error:
+			# Hermes recognizes this as the page's answer, not a backend outage eligible for rescue.
+			return {**base, "error": f"HTTP {response.status_code} from origin: {response.reason_phrase}"}
+		response.raise_for_status()
+		final_url = str(response.url)
+		content_type = response.headers.get("content-type", "").lower()
+		if content_type.partition(";")[0].strip() == "application/pdf":
+			return {**base, **_refusal(final_url, "unsupported_pdf", _PDF_ERROR)}
+		body = bytearray()
+		async for chunk in response.aiter_bytes():
+			if len(body) + len(chunk) > _MAX_PAGE_BYTES:
+				message = f"Page too large for Basic Web Extract (limit {_MAX_PAGE_BYTES:,} bytes)"
+				return {**base, **_refusal(final_url, "max_page_bytes", message)}
+			body.extend(chunk)
+			if body.startswith(b"%PDF-"):
+				return {**base, **_refusal(final_url, "unsupported_pdf", _PDF_ERROR)}
+
+		title, markdown = await asyncio.to_thread(_convert_page, body, response.encoding or "utf-8", content_type, convert)
+		return {
+			"url": final_url,
+			"title": title,
+			"content": markdown,
+			"raw_content": markdown,
+			"metadata": {
+				**base["metadata"],
+				"title": title,
+				"contentType": content_type,
+				"statusCode": response.status_code,
+			},
+		}
 
 	def get_setup_schema(self) -> dict[str, Any]:
 		return {

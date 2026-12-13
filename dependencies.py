@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import logging
 import os
 import shutil
@@ -46,12 +47,12 @@ def _lazy_installs_allowed() -> bool:
 
 		config = load_config()
 		security = config.get("security") or {}
-		if not bool(security.get("allow_lazy_installs", True)):
+		if security.get("allow_lazy_installs", True) is not True:
 			return False
 	except Exception:
-		pass
+		return False
 
-	return os.environ.get("HERMES_DISABLE_LAZY_INSTALLS") != "1"
+	return os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").strip().lower() not in {"1", "true", "yes"}
 
 
 def _run_installer(command: list[str], timeout: int) -> tuple[bool, str]:
@@ -116,7 +117,7 @@ def _import_dependencies() -> tuple[Any, Callable[[str], Any]]:
 
 
 def load_dependencies() -> tuple[Any, Callable[[str], Any]]:
-	"""Import dependencies, installing them once on the first missing import."""
+	"""Import lazily; only pre-PM Hermes needs the first-use installer."""
 	global _DEPENDENCIES
 
 	if _DEPENDENCIES is not None:
@@ -127,7 +128,12 @@ def load_dependencies() -> tuple[Any, Callable[[str], Any]]:
 			return _DEPENDENCIES
 		try:
 			_DEPENDENCIES = _import_dependencies()
-		except ImportError:
+		except ImportError as exc:
+			# PM admits pyproject.toml dependencies together. sys.executable can be the shared store Python.
+			if importlib.util.find_spec("pm") is not None:
+				raise DependencyInstallError(
+					f"{exc}. Run `hermes pm repair`, then restart Hermes."
+				) from exc
 			logger.info(
 				"Basic Web Extract dependencies missing; installing: %s",
 				", ".join(_DEPENDENCY_SPECS),

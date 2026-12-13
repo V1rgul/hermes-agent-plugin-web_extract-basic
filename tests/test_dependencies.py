@@ -26,7 +26,19 @@ def test_load_dependencies_reuses_installed_imports(monkeypatch):
 	assert install_calls == []
 
 
-def test_load_dependencies_installs_once_when_import_is_missing(monkeypatch):
+def test_managed_hermes_reports_repair_without_running_installers(monkeypatch):
+	def missing():
+		raise ModuleNotFoundError("html_to_markdown missing")
+
+	monkeypatch.setattr(dependencies, "_import_dependencies", missing)
+	monkeypatch.setattr(dependencies, "_lazy_installs_allowed", lambda: True)
+	monkeypatch.setattr(dependencies, "_run_installer", lambda *a: pytest.fail("must not modify the managed runtime"))
+	with pytest.raises(dependencies.DependencyInstallError, match="hermes pm repair"):
+		dependencies.load_dependencies()
+
+
+def test_legacy_hermes_installs_once_when_import_is_missing(monkeypatch):
+	monkeypatch.setitem(dependencies.sys.modules, "pm", None)
 	expected = (object(), lambda value: value)
 	state = {"installed": False, "install_calls": 0, "import_calls": 0}
 
@@ -90,6 +102,22 @@ def test_disabled_lazy_installs_return_actionable_errors(monkeypatch):
 	message = str(error.value)
 	assert "lazy installs are disabled" in message
 	assert "pip install" in message
+
+
+def test_legacy_installer_respects_runtime_opt_out_and_unreadable_policy(monkeypatch):
+	from hermes_cli import config
+
+	monkeypatch.setattr(config, "load_config", lambda: {})
+	monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", " Yes ")
+	assert not dependencies._lazy_installs_allowed()
+	monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS")
+	assert dependencies._lazy_installs_allowed()
+
+	def unreadable():
+		raise OSError("unreadable policy")
+
+	monkeypatch.setattr(config, "load_config", unreadable)
+	assert not dependencies._lazy_installs_allowed()
 
 
 def test_pip_fallback_uses_active_python(monkeypatch):

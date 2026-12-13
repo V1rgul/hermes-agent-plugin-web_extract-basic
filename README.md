@@ -22,9 +22,9 @@ Install, enable, and select the plugin with one command:
 hermes plugins install V1rgul/hermes-agent-plugin-web_extract-basic --enable && hermes config set web.extract_backend basic
 ```
 
-On the first `web_extract` call, the plugin checks whether `httpx` and `html-to-markdown` are importable. If either is missing, it installs both into the active Hermes Python environment and then continues the extraction. Later calls reuse the installed packages.
+Hermes prepares the dependencies declared in `pyproject.toml` when enabling the plugin. If an enabled plugin reports missing packages, run `hermes pm repair` and restart Hermes. The plugin never runs pip against the managed interpreter.
 
-Automatic installation follows Hermes' `security.allow_lazy_installs` setting. If lazy installation is disabled or package installation fails, `web_extract` returns the installer error and a manual installation command.
+Only older Hermes releases without a package manager need the first-use installer. It respects `security.allow_lazy_installs` and `HERMES_DISABLE_LAZY_INSTALLS`.
 
 Then start a new Hermes session. If you use the messaging gateway, restart it:
 
@@ -34,10 +34,10 @@ hermes gateway restart
 
 ## Alternative pip installation
 
-The repository is also a Python package. Installing it into the Hermes virtual environment installs its dependencies eagerly and registers the same plugin through a Python entry point:
+Only for an externally managed Python environment: use the same interpreter that runs Hermes. The Python entry point registers the same provider as the directory installation.
 
 ```bash
-"${HERMES_HOME:-$HOME/.hermes}/hermes-agent/venv/bin/python" -m pip install --upgrade 'git+https://github.com/V1rgul/hermes-agent-plugin-web_extract-basic.git' && hermes plugins enable web-basic-web_extract && hermes config set web.extract_backend basic
+python -m pip install --upgrade 'git+https://github.com/V1rgul/hermes-agent-plugin-web_extract-basic.git' && hermes plugins enable web-basic-web_extract && hermes config set web.extract_backend basic
 ```
 
 ## Requirements
@@ -52,3 +52,11 @@ The repository is also a Python package. Installing it into the Hermes virtual e
 - Supports extraction only, not web search.
 - Fetches static HTTP responses; it does not execute JavaScript.
 - Supports `http://` and `https://` URLs only.
+- Pages are limited to 16 MiB after decompression, before conversion. Oversized responses and PDFs return an error instead of caching partial or binary text. For PDF documents, download the file and use `read_file`.
+- Hermes can retry a backend outage through an external service. Set `web.keyless_rescue` to `false` if you want to avoid that fallback. Origin HTTP errors and blocked redirects are not backend outages.
+
+## Integration notes
+
+- The provider uses Hermes's guarded HTTP client and checks each redirect before following it. The public URL safety API checks addresses, not domain rules, so the redirect check also uses the same internal `tools.website_policy.check_website_access` helper as `web_extract`. Manual redirects let the plugin check both policies off the event loop and skip redirect bodies.
+- `url` reports the final page. `metadata.sourceURL` keeps the original request so Hermes can cache it and recheck the final destination. Hermes owns truncation and storage.
+- The title parser stops at the end of the title or head. This keeps HTML entity decoding and fragment support without scanning the body or including SVG titles.

@@ -19,6 +19,10 @@ else:
 # Hermes budgets converted text, not the downloaded page. Leave room for markup but bound each concurrent fetch.
 _MAX_PAGE_BYTES = 16 * 1024 * 1024
 _PDF_ERROR = "Basic Web Extract cannot convert PDF files. Download the file and use read_file."
+# Reject known binary formats before decoding can destroy their signatures. SVG is text.
+_RASTER_TYPES = {
+	"image/avif", "image/bmp", "image/gif", "image/jpeg", "image/png", "image/tiff", "image/webp", "image/x-icon",
+}
 _CHROME_USER_AGENT = (
 	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 	"(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
@@ -182,19 +186,21 @@ class BasicExtractProvider(WebSearchProvider):
 						request = response.next_request
 						continue
 					return await self._page_result(response, convert, base)
-			return {**base, "error": "Basic extraction failed: exceeded maximum allowed redirects"}
+			return {**base, **_refusal(url, "max_redirects", "Basic extraction failed: exceeded maximum allowed redirects")}
 		except Exception as exc:
 			return {**base, "error": f"Basic extraction failed: {exc}"}
 
 	async def _page_result(self, response: Any, convert: Callable[[str], Any], base: dict[str, Any]) -> dict[str, Any]:
-		if response.is_error:
-			# Hermes recognizes this as the page's answer, not a backend outage eligible for rescue.
+		# We never request a range. A partial page or a terminal redirect is an origin response, not a cacheable document or a backend outage.
+		if not response.is_success or response.status_code == 206:
 			return {**base, "error": f"HTTP {response.status_code} from origin: {response.reason_phrase}"}
-		response.raise_for_status()
 		final_url = str(response.url)
 		content_type = response.headers.get("content-type", "").lower()
-		if content_type.partition(";")[0].strip() == "application/pdf":
+		media_type = content_type.partition(";")[0].strip()
+		if media_type == "application/pdf":
 			return {**base, **_refusal(final_url, "unsupported_pdf", _PDF_ERROR)}
+		if media_type in _RASTER_TYPES:
+			return {**base, **_refusal(final_url, "unsupported_image", f"URL returned an image ({media_type}), not a text page.")}
 		body = bytearray()
 		async for chunk in response.aiter_bytes():
 			if len(body) + len(chunk) > _MAX_PAGE_BYTES:

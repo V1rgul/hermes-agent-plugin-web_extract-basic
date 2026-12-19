@@ -26,7 +26,7 @@ def test_extract_reports_dependency_install_failure_for_each_url(monkeypatch):
 @pytest.fixture
 def requests(monkeypatch):
 	seen = []
-	redirects = {"/start": "/page", "/blocked": "https://denied.test/page", "/private": "https://internal.test/page"}
+	redirects = {"/start": "/page", "/blocked": "https://denied.test/page", "/private": "https://internal.test/page", "/loop": "/loop"}
 
 	async def respond(self, request):
 		seen.append(request)
@@ -35,6 +35,10 @@ def requests(monkeypatch):
 			return httpx.Response(302, headers={"Location": redirects[path]})
 		if path == "/missing":
 			return httpx.Response(404)
+		if path == "/partial":
+			return httpx.Response(206, headers={"Content-Range": "bytes 0-3/10"}, text="Part")
+		if path == "/no-location":
+			return httpx.Response(302)
 		if path == "/text":
 			return httpx.Response(200, text="  plain text  ")
 		return httpx.Response(200, headers={"Content-Type": "text/html"}, text=(
@@ -70,12 +74,21 @@ def test_redirect_retains_cache_key_and_document_title(requests):
 	assert "# Menu" in result["content"] == result["raw_content"]
 
 
-def test_origin_error_does_not_trigger_hermes_rescue(requests):
+@pytest.mark.parametrize("path, status", [("missing", "404"), ("partial", "206"), ("no-location", "302")])
+def test_incomplete_or_failed_origin_response_is_not_a_page_or_outage(requests, path, status):
 	from tools.web_tools_extract import _backend_failed_whole_batch
 
-	results = asyncio.run(provider.BasicExtractProvider().extract(["https://example.test/missing"]))
-	assert "404" in results[0]["error"]
+	results = asyncio.run(provider.BasicExtractProvider().extract([f"https://example.test/{path}"]))
+	assert not results[0]["content"] and not results[0]["raw_content"]
+	assert status in results[0]["error"]
 	assert not _backend_failed_whole_batch(results)
+
+
+def test_redirect_limit_is_not_retried_externally(requests):
+	from tools.web_tools_rescue import _policy_blocked_result
+
+	result, = asyncio.run(provider.BasicExtractProvider().extract(["https://example.test/loop"]))
+	assert "redirects" in result["error"] and _policy_blocked_result(result)
 
 
 def test_blocked_redirects_are_not_fetched_or_retried(requests, monkeypatch):
@@ -156,19 +169,20 @@ def test_stream_stops_at_limit_without_caching_partial_text(monkeypatch):
 	assert _policy_blocked_result(result)
 
 
-def test_declared_pdf_is_refused_before_reading_the_body(monkeypatch):
+@pytest.mark.parametrize("content_type, hint", [("application/pdf; version=1.7", "PDF"), ("Image/PNG", "image/png")])
+def test_declared_binary_is_refused_before_reading_the_body(monkeypatch, content_type, hint):
 	from tools.web_tools_rescue import _policy_blocked_result
 
 	class Unreadable(httpx.AsyncByteStream):
 		def __aiter__(self):
-			pytest.fail("a declared PDF requires no body read")
+			pytest.fail("a declared binary requires no body read")
 
 	async def respond(self, request):
-		return httpx.Response(200, stream=Unreadable(), headers={"Content-Type": "application/pdf; version=1.7"})
+		return httpx.Response(200, stream=Unreadable(), headers={"Content-Type": content_type})
 
 	monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
 	result, = asyncio.run(provider.BasicExtractProvider().extract(["https://example.test/document"]))
-	assert "PDF" in result["error"] and _policy_blocked_result(result)
+	assert hint in result["error"] and _policy_blocked_result(result)
 
 
 def test_mislabeled_pdf_is_not_returned_as_garbled_success(monkeypatch):

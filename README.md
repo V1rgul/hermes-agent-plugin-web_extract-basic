@@ -52,8 +52,8 @@ python -m pip install --upgrade 'git+https://github.com/V1rgul/hermes-agent-plug
 - Supports extraction only, not web search.
 - Fetches static HTTP responses; it does not execute JavaScript.
 - Supports `http://` and `https://` URLs only.
-- Pages are limited to 16 MiB after decompression, before conversion. Oversized responses and PDFs return an error instead of caching partial or binary text. For PDF documents, download the file and use `read_file`.
-- Hermes can retry a backend outage through an external service. Set `web.keyless_rescue` to `false` if you want to avoid that fallback. Origin HTTP errors and blocked redirects are not backend outages.
+- Pages are limited to 16 MiB after decompression, before conversion. Oversized responses, HTTP 206 partial responses, PDFs and declared common raster images return an error instead of caching partial or binary text. For PDF documents, download the file and use `read_file`.
+- Hermes can retry a backend outage through an external service. Set `web.keyless_rescue` to `false` if you want to avoid that fallback. Origin HTTP errors, redirects without a destination, blocked redirects and redirect limits are not backend outages.
 
 ## Integration notes
 
